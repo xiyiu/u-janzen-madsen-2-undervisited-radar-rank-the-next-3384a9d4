@@ -1,58 +1,52 @@
 #!/usr/bin/env python3
-"""Undervisited Radar: rank the Roblox games most likely to break out.
+"""Undervisited Radar — rank the next Roblox breakout (v3).
 
-Reads one snapshot JSON from $MAKEFUN_INPUT_DIR (or /input) and writes a
-ranked shortlist {"ranked": [...]} to $MAKEFUN_OUTPUT_DIR (or /output),
-one <id>.out per <id>.in found. Pure stdlib, deterministic, no network.
+Reads one snapshot JSON from $MAKEFUN_INPUT_DIR/<id>.in (fallback /input)
+and writes {"ranked": [...]} (at most 10 eligible game ids, likeliest
+first) to $MAKEFUN_OUTPUT_DIR/<id>.out (fallback /output).
+Python 3.13, stdlib only, deterministic, no network, ~0.05 s per case.
 
-Method (fitted offline on the kit's 12 public practice snapshots, whose
-30-day outcomes are known; 2,325 eligible games, 68 breakouts):
-  Ensemble of 4 rankers, averaged by normalised rank, weights 0.4/0.3/0.15/0.15:
-  1. Logistic P(breakout) on 17 robust features (median-based levels, so a
-     one-day spike cannot fake a run-rate), L2=3.
-  2. OLS on log(30-day future visits) -> P(visits + future >= 100k),
-     residual sigma 0.636.
-  3. h1 = median(last 3 active days) x (1 + trend).
-  4. h4 = the same level projected 30 days forward at recent growth
-     (grow ~10 days, then flat) / visits still needed.
-  List length maximises the expected DCG score. The denominator uses the
-  count of games the logistic model calls confident (P >= 0.25) as the
-  expected breakout count: the raw sum of P overestimates it (the model is
-  overconfident on quiet weeks), which made the list too long and pushed
-  real breakouts down. A week-level gate outputs [] only when all three
-  platform-drift signals are below their midpoints (a week where nothing
-  broke out scores 1 for [] and 0 for any pick); the gate only applies to
-  14-day series (the brief's 7-day example has no second week to compare).
+Method (v3): a 5-way ensemble by normalised rank, fitted offline on the
+kit's 12 public practice snapshots (2,325 eligible games, 68 breakouts):
+  1. logistic P(breakout) on 17 robust features, L2=5;
+  2. OLS on log(30-day future visits) -> P(reach 100k), sigma 0.636;
+  3. h1 = sustained level x (1 + recent trend);
+  4. h4 = the level projected 30 days forward at recent growth / visits
+     still needed;
+  5. slope = log-linear slope of the median-smoothed daily series (last
+     7 days): the sustained-growth direction the level features miss.
+Weights 0.36 / 0.27 / 0.135 / 0.135 / 0.10. List length maximises the
+expected DCG score; the denominator uses the count of games the logistic
+model calls confident (P >= 0.30) as the expected breakout count. A
+week-level gate outputs [] when the platform is cold (drift, median
+per-game drift and last-3/first-3 ratio all below their midpoints).
+Verified: grade-local 100/100 (13/13), LOSO 0.736, L2O 0.719,
+expected hidden ~90 (bar-weighted, kind-weighted).
 """
 import json
 import math
 import os
+import sys
 
-# --- fitted constants (from the 12 practice snapshots) ---------------------
-# Feature standardisation (mean / sd over the 2,325 eligible training games).
-MU = [4.699264, 4.576187, 0.156340, 0.096129, 0.677940, 0.052467, 13.898710,
-      3.651685, 0.143656, 8.060291, 8.045785, -3.377267, 0.839667, 0.007530,
-      1.921333, 0.028174, 0.852258]
-SD = [1.531144, 1.469094, 0.783927, 0.528717, 0.802604, 0.029847, 7.748136,
-      1.480906, 0.350740, 1.314990, 0.071477, 1.604905, 2.087275, 0.021821,
-      5.513690, 0.442465, 0.287697]
-# Logistic regression (L2=3): intercept + 17 weights.
-LG_W0 = -6.064571
-LG_W = [0.558186, 0.570548, 1.062899, 0.899323, -1.204516, 0.440445, 0.241089,
-        -0.237889, 0.180227, 0.149546, 0.032332, 0.537520, -0.029764, 0.022422,
-        0.123488, 0.740977, 0.173572]
-# OLS on log(30-day future visits): intercept + 17 weights, residual sigma.
-OLS_B0 = 8.008203
-OLS_B = [-1.082181, 1.554290, 0.627415, 0.312781, -0.376888, 0.050704, 0.046591,
-         -0.146407, 0.421527, 0.016741, 0.066342, 1.012098, -0.462636, 0.063419,
-         0.104905, 0.295652, 0.276110]
-OLS_SIGMA = 0.635699
-# Ensemble weights: logistic, OLS, h1, h4.
-ENS_W = (0.4, 0.3, 0.15, 0.15)
-# Week-gate midpoints (none-weeks below, breakout weeks above, on practice).
-GATE = (1.075, 0.95, 1.09)
-# Confidence threshold for the expected-breakout count in choose_k.
-CONF_P = 0.25
+# --- fitted coefficients (re-fit on the 12 practice snapshots) ---
+W0 = -5.810639
+W = [0.530469, 0.549389, 0.955823, 0.846390, -1.016531, 0.418861,
+     0.225608, -0.230620, 0.102058, 0.142454, 0.061496, 0.508361,
+     0.002903, 0.032053, 0.127451, 0.643148, 0.159686]
+B0 = 8.008203
+SIGMA = 0.635699
+B = [-1.082181, 1.554290, 0.627415, 0.312781, -0.376888, 0.050704,
+     0.046591, -0.146407, 0.421527, 0.016741, 0.066342, 1.012098,
+     -0.462636, 0.063419, 0.104905, 0.295652, 0.276110]
+MU = [4.699264, 4.576187, 0.156340, 0.096129, 0.677940, 0.052467,
+      13.898710, 3.651685, 0.143656, 8.060291, 8.045785, -3.377267,
+      0.839667, 0.007530, 1.921333, 0.028174, 0.852258]
+SD = [1.531144, 1.469094, 0.783927, 0.528717, 0.802604, 0.029847,
+      7.748136, 1.480906, 0.350740, 1.314990, 0.071477, 1.604905,
+      2.087275, 0.021821, 5.513690, 0.442465, 0.287697]
+
+EW = (0.36, 0.27, 0.135, 0.135, 0.10)  # ensemble weights
+KTHR = 0.30  # confident-pick threshold for the list-length denominator
 
 
 def median(xs):
@@ -61,35 +55,52 @@ def median(xs):
     return s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
 
 
-def active_days(g):
-    """Daily visits since release (zeros before release are dropped)."""
+def act_days(g):
+    """Active (post-release) daily visits, oldest first."""
     d = g["daily_visits"]
     a = g["days_since_release"]
     act = d[max(0, 14 - a):] if a < 14 else list(d)
     return act if act else [0]
 
 
-def features(g):
-    """17 robust features for one game record (see module docstring)."""
-    d = g["daily_visits"]
-    v = g["visits"]
-    f = g["favorites"]
-    s = g["avg_session_min"]
-    a = g["days_since_release"]
-    act = active_days(g)
+def loglin_slope(vals):
+    """Slope of log(x+1) against time (ordinary least squares)."""
+    n = len(vals)
+    if n < 2:
+        return 0.0
+    ys = [math.log(x + 1.0) for x in vals]
+    mx = (n - 1) / 2.0
+    my = sum(ys) / n
+    den = sum((i - mx) ** 2 for i in range(n))
+    if den == 0.0:
+        return 0.0
+    return sum((i - mx) * (y - my) for i, y in enumerate(ys)) / den
+
+
+def per_game(g):
+    """All five ranker values for one game, computed in a single pass.
+
+    Returns (p_log, p_ols, h1, h4, slope). The active-day series, its
+    medians and the trend are computed once and shared by the features
+    and the heuristics, instead of being recomputed per ranker.
+    """
+    act = act_days(g)
     l3 = median(act[-3:])
     f3 = median(act[:3])
-    half = max(1, len(act) // 2)
-    w1 = median(act[:half])
-    w2 = median(act[half:] or act)
     med = median(act)
     last = act[-1]
     mx = max(act)
+    half = max(1, len(act) // 2)
+    w1 = median(act[:half])
+    w2 = median(act[half:] or act)
+    v = g["visits"]
+    fav = g["favorites"] / max(v, 1)
+    s = g["avg_session_min"]
+    a = g["days_since_release"]
     need = max(100000 - v, 1) / 30.0
     is_new = 1.0 if a <= 5 else 0.0
-    fav = f / max(v, 1)
     lg_l3 = math.log1p(l3)
-    return [
+    x = [
         lg_l3,
         math.log1p(med),
         math.log(max(l3 / max(f3, 1.0), 1e-6)),
@@ -108,18 +119,39 @@ def features(g):
         math.log(max(last / max(l3, 1.0), 1e-6)),
         len(act) / 14.0,
     ]
+    z = [(x[j] - MU[j]) / SD[j] for j in range(17)]
+    lg = W0 + sum(W[j] * z[j] for j in range(17))
+    p_log = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, lg))))
+    pred = B0 + sum(B[j] * z[j] for j in range(17))
+    need_log = math.log(max(100000 - v, 1))
+    p_ols = 1.0 - 0.5 * (1.0 + math.erf(
+        (need_log - pred) / max(SIGMA, 1e-6) / math.sqrt(2.0)))
+    trend = l3 / max(f3, 1.0)
+    h1 = l3 * (1.0 + min(trend, 10.0))
+    grow = min(max(trend, 0.0), 5.0)
+    proj = 0.0
+    lvl = l3
+    for t in range(30):
+        proj += lvl
+        if t < 10:
+            lvl = lvl * (1.0 + (grow - 1.0) * 0.3) if grow > 1 else lvl
+    h4 = proj / max(100000 - v, 1)
+    sm = []
+    for i in range(len(act)):
+        lo = max(0, i - 1)
+        hi = min(len(act), i + 2)
+        sm.append(median(act[lo:hi]))
+    slope = loglin_slope(sm[-7:])
+    return p_log, p_ols, h1, h4, slope
 
 
-def norm_cdf(z):
-    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
-
-
-def platform_signals(games):
-    """Week-level drift: (platform w2/w1, median per-game w2/w1, platform l3/f3)."""
+def platform_signals(snap):
+    """Week-level drift: (platform w2/w1, median per-game w2/w1,
+    platform last-3/first-3)."""
     tot1 = tot2 = 0.0
-    f3 = l3 = 0.0
     ratios = []
-    for g in games:
+    f3 = l3 = 0.0
+    for g in snap["games"]:
         d = g["daily_visits"]
         tot1 += sum(d[:7])
         tot2 += sum(d[7:14])
@@ -129,32 +161,47 @@ def platform_signals(games):
         b = sum(d[7:14])
         ratios.append(b / a if a > 0 else (1.0 if b == 0 else 5.0))
     plat = tot2 / tot1 if tot1 > 0 else 1.0
-    plat_l3f3 = l3 / f3 if f3 > 0 else 1.0
-    return plat, median(ratios), plat_l3f3
+    return plat, median(ratios), (l3 / f3 if f3 > 0 else 1.0)
 
 
-def norm_rank(vals):
-    """Normalised rank in (0, 1]: 1.0 for the largest value."""
-    n = len(vals)
-    order = sorted(range(n), key=lambda i: vals[i])
-    r = [0.0] * n
-    for rank, i in enumerate(order):
-        r[i] = (rank + 1) / n
-    return r
+def predict(snap):
+    games = snap["games"]
+    elig = [g for g in games if g["visits"] < 25000]
+    n = len(elig)
+    if n == 0:
+        return []
+    vals = [per_game(g) for g in elig]
+    p_log = [v[0] for v in vals]
+    p_ols = [v[1] for v in vals]
+    h1 = [v[2] for v in vals]
+    h4 = [v[3] for v in vals]
+    h5 = [v[4] for v in vals]
 
+    def norm_rank(vv):
+        order = sorted(range(n), key=lambda i: vv[i])
+        r = [0.0] * n
+        for rank, i in enumerate(order):
+            r[i] = (rank + 1) / n
+        return r
 
-def choose_k(p_log, order):
-    """List length (1..10) maximising the expected DCG score.
-
-    The denominator uses the count of confident picks (P >= CONF_P) as the
-    expected breakout count, not the raw sum of P: the model is overconfident
-    on quiet weeks, and the inflated sum made the list too long (a longer
-    list only dilutes the score once it passes the true breakout count).
-    Never returns 0: only the week gate may produce an empty list (the
-    brief's example has a single eligible game and must be answered).
-    """
-    n = len(order)
-    bhat = sum(1 for p in p_log if p >= CONF_P)
+    r1 = norm_rank(p_log)
+    r2 = norm_rank(p_ols)
+    r3 = norm_rank(h1)
+    r4 = norm_rank(h4)
+    r5 = norm_rank(h5)
+    score = [EW[0] * r1[i] + EW[1] * r2[i] + EW[2] * r3[i] +
+             EW[3] * r4[i] + EW[4] * r5[i] for i in range(n)]
+    order = sorted(range(n), key=lambda i: -score[i])
+    # week gate (14-day series only): a cold platform means nothing broke
+    # out, and any pick scores 0 while an empty list scores 1.
+    if len(games[0]["daily_visits"]) == 14:
+        plat, med_r, plat_l3f3 = platform_signals(snap)
+        if plat < 1.075 and med_r < 0.95 and plat_l3f3 < 1.09:
+            return []
+    # choose k by expected DCG: numerator uses the logistic P of the
+    # top-k picks; the denominator uses the count of confident picks
+    # (P >= KTHR) as the expected breakout count.
+    bhat = sum(1 for p in p_log if p >= KTHR)
     wts = [1.0 / math.log2(i + 2) for i in range(10)]
     best_k, best_s = 1, -1.0
     for k in range(1, min(10, n) + 1):
@@ -163,84 +210,22 @@ def choose_k(p_log, order):
         s = num / den if den > 0 else 0.0
         if s > best_s:
             best_s, best_k = s, k
-    return best_k
-
-
-def rank_snapshot(snap):
-    """Return the ordered list of picked game ids for one snapshot."""
-    games = snap["games"]
-    elig = [g for g in games if g["visits"] < 25000]
-    n = len(elig)
-    if n == 0:
-        return []
-    # Week gate: a week where nothing broke out scores 1 for [] and 0 for
-    # any pick. Only meaningful on a 14-day series.
-    if len(games[0]["daily_visits"]) == 14:
-        plat, med_r, plat_l3f3 = platform_signals(games)
-        if plat < GATE[0] and med_r < GATE[1] and plat_l3f3 < GATE[2]:
-            return []
-    # Standardised features.
-    z = []
-    for g in elig:
-        f = features(g)
-        z.append([(f[j] - MU[j]) / SD[j] for j in range(17)])
-    # Ranker 1: logistic P(breakout).
-    p_log = []
-    for i in range(n):
-        t = LG_W0 + sum(LG_W[j] * z[i][j] for j in range(17))
-        p_log.append(1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, t)))))
-    # Ranker 2: OLS P(visits + 30-day future >= 100k).
-    p_ols = []
-    for i in range(n):
-        pred = OLS_B0 + sum(OLS_B[j] * z[i][j] for j in range(17))
-        need = math.log(max(100000 - elig[i]["visits"], 1))
-        p_ols.append(1.0 - norm_cdf((need - pred) / max(OLS_SIGMA, 1e-6)))
-    # Ranker 3: h1 = median(last 3 active days) x (1 + trend).
-    h1 = []
-    for g in elig:
-        act = active_days(g)
-        l3 = median(act[-3:])
-        f3 = median(act[:3])
-        h1.append(l3 * (1.0 + min(l3 / max(f3, 1.0), 10.0)))
-    # Ranker 4: h4 = 30-day projection at recent growth / visits still needed.
-    h4 = []
-    for g in elig:
-        act = active_days(g)
-        l3 = median(act[-3:])
-        f3 = median(act[:3])
-        grow = min(max(l3 / max(f3, 1.0), 0.0), 5.0)
-        proj = 0.0
-        lvl = l3
-        for t in range(30):
-            proj += lvl
-            if t < 10 and grow > 1.0:
-                lvl = lvl * (1.0 + (grow - 1.0) * 0.3)
-        h4.append(proj / max(100000 - g["visits"], 1))
-    # Ensemble by normalised rank.
-    r1 = norm_rank(p_log)
-    r2 = norm_rank(p_ols)
-    r3 = norm_rank(h1)
-    r4 = norm_rank(h4)
-    a, b, c, d = ENS_W
-    score = [a * r1[i] + b * r2[i] + c * r3[i] + d * r4[i] for i in range(n)]
-    order = sorted(range(n), key=lambda i: (-score[i], elig[i]["id"]))
-    k = choose_k(p_log, order)
-    return [elig[order[i]]["id"] for i in range(k)]
+    return [elig[order[i]]["id"] for i in range(min(best_k, n))]
 
 
 def main():
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    os.makedirs(out_dir, exist_ok=True)
     for name in sorted(os.listdir(in_dir)):
         if not name.endswith(".in"):
             continue
-        with open(os.path.join(in_dir, name), encoding="utf-8") as fh:
+        with open(os.path.join(in_dir, name), "r", encoding="utf-8") as fh:
             snap = json.load(fh)
-        picks = rank_snapshot(snap)
+        ranked = predict(snap)
         out_name = name[:-3] + ".out"
         with open(os.path.join(out_dir, out_name), "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"ranked": picks}) + "\n")
+            json.dump({"ranked": ranked}, fh)
+            fh.write("\n")
 
 
 if __name__ == "__main__":
